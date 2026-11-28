@@ -1,5 +1,5 @@
 import { MotionConfig } from "framer-motion";
-import { useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { AskBar, renderMessageText } from "./components/Conversation";
 import { Greeting, Thread } from "./components/Thread";
 import { Guide } from "./components/Guide";
@@ -9,6 +9,17 @@ import { ChevronDownIcon, ChevronLeftIcon, GlobeIcon, InfoIcon, LocationIcon, Pe
 import { InfoPanel } from "./components/InfoPanel";
 import { LocationSearch } from "./components/LocationSearch";
 import { MapView } from "./components/MapView";
+
+// The globe intro pulls in three.js, so it loads only when it will play.
+const IntroGlobe = lazy(() => import("./components/IntroGlobe"));
+function playIntro() {
+  if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return false;
+  try {
+    return !sessionStorage.getItem("caremap:intro");
+  } catch {
+    return true;
+  }
+}
 import { Menu } from "./components/Menu";
 import { NeedPicker } from "./components/NeedPicker";
 import { ResultCard } from "./components/ResultCard";
@@ -53,6 +64,8 @@ const STARTERS = [
 const INLINE = 4;
 
 export default function App() {
+  const [opening] = useState<"intro" | "normal">(() => (playIntro() ? "intro" : "normal"));
+  const [handoff, setHandoff] = useState(false);
   const { facilities: allFacilities, clinics, urgentCare, zipCentroids, loading: dataLoading, error, ensureStates } = useCareMapData();
   const cm = useCareMap(allFacilities, zipCentroids, clinics, urgentCare);
   const { profile, facilities } = cm;
@@ -276,7 +289,14 @@ export default function App() {
           activeCcn={activeCcn}
           onSelectFacility={handleSelectFacility}
           onSelectPreviewFacility={handleSelectPreviewFacility}
+          opening={opening}
+          handoff={handoff}
         />
+        {opening === "intro" && (
+          <Suspense fallback={<div className="fixed inset-0 z-[60] bg-[#05070d]" />}>
+            <IntroGlobe to={[-74.4, 40.1]} onHandoff={() => setHandoff(true)} />
+          </Suspense>
+        )}
 
         <InfoPanel open={infoOpen} onClose={() => setInfoOpen(false)} />
 

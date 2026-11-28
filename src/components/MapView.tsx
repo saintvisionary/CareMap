@@ -1,11 +1,12 @@
 import * as maplibregl from "maplibre-gl";
 import "maplibre-gl/dist/maplibre-gl.css";
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { CLINIC_COLOR, facilityTier, TIER_COLORS, URGENT_CARE_COLOR, type FacilityWithDistance } from "../lib/geo";
 import type { InsuranceType } from "../lib/intake";
 import type { InternationalFacility } from "../lib/international";
 import type { Facility } from "../lib/types";
 import type { MapFlyTo } from "../hooks/useCareMap";
+import type { Beacon, BeaconLayer } from "./beaconLayer";
 
 // OpenFreeMap's "fiord" layout in a deeper, richer navy than its stock
 // slate: water darker than land, parks a muted teal, labels a cool off-white,
@@ -63,6 +64,36 @@ const NAVY: Record<string, Record<string, string>> = {
   place_continent: { "text-color": "#c4cddf", "text-halo-color": LABEL_HALO },
 };
 
+// Buildings rise out of the map once you're close enough to see a block,
+// in the basemap's own navy, so a tilted city reads in depth. Beams from the
+// beacon layer pass behind them correctly because they share the depth buffer.
+function add3dBuildings(map: maplibregl.Map) {
+  if (map.getLayer("building-3d") || !map.getSource("openmaptiles")) return;
+  const before = map.getStyle().layers?.find((l) => l.type === "symbol")?.id;
+  map.addLayer(
+    {
+      id: "building-3d",
+      type: "fill-extrusion",
+      source: "openmaptiles",
+      "source-layer": "building",
+      minzoom: 14,
+      paint: {
+        "fill-extrusion-color": ["interpolate", ["linear"], ["coalesce", ["get", "render_height"], 0], 0, "#26314a", 60, "#34415f"],
+        "fill-extrusion-height": ["interpolate", ["linear"], ["zoom"], 14, 0, 15, ["coalesce", ["get", "render_height"], 6]],
+        "fill-extrusion-base": ["coalesce", ["get", "render_min_height"], 0],
+        "fill-extrusion-opacity": 0.85,
+      },
+    },
+    before
+  );
+}
+
+function beaconColor(f: FacilityWithDistance, fplPct: number | null, insuranceType: InsuranceType | null) {
+  if (f.type === "urgent_care") return URGENT_CARE_COLOR;
+  if (f.type === "fqhc") return CLINIC_COLOR;
+  return TIER_COLORS[facilityTier(f, fplPct, insuranceType)];
+}
+
 function applyNavy(map: maplibregl.Map) {
   for (const [id, paint] of Object.entries(NAVY)) {
     if (!map.getLayer(id)) continue;
@@ -84,7 +115,13 @@ interface MapViewProps {
   activeCcn: string | null;
   onSelectFacility: (ccn: string) => void;
   onSelectPreviewFacility: (facility: Facility) => void;
+  /** "intro": the globe intro is playing over the map; start high and wait for `handoff`. */
+  opening?: "intro" | "normal";
+  /** The intro has finished: carry its motion on down to the opening view. */
+  handoff?: boolean;
 }
+
+const OPENING = { center: [-74.4, 40.1] as [number, number], zoom: 6.6, pitch: 30 };
 
 export function MapView({
   facilities,
@@ -96,32 +133,47 @@ export function MapView({
   activeCcn,
   onSelectFacility,
   onSelectPreviewFacility,
+  opening = "normal",
+  handoff = false,
 }: MapViewProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<maplibregl.Map | null>(null);
   const markersRef = useRef<Map<string, maplibregl.Marker>>(new Map());
   const readyRef = useRef(false);
+  const beaconsRef = useRef<BeaconLayer | null>(null);
+  const [beaconsReady, setBeaconsReady] = useState(false);
 
   // Tracks whether ambient idle rotation should still be running -- checked
   // before queuing each next step, so it stops cleanly without needing to
   // cancel anything mid-flight (see below for why a raw rAF/setBearing loop
   // couldn't do this safely).
   const idleActiveRef = useRef(true);
+  const startIdleRef = useRef<() => void>(() => {});
 
   useEffect(() => {
     if (!containerRef.current) return;
     const map = new maplibregl.Map({
       container: containerRef.current,
       style: STYLE_URL,
-      center: [-74.4, 40.1],
-      zoom: 6.6,
-      pitch: 30,
+      center: OPENING.center,
+      // Under the intro the map starts where the globe's fall ends.
+      zoom: opening === "intro" ? 4.9 : OPENING.zoom,
+      pitch: opening === "intro" ? 0 : OPENING.pitch,
       attributionControl: { compact: true },
     });
     mapRef.current = map;
     map.on("style.load", () => applyNavy(map));
     map.once("load", () => {
       readyRef.current = true;
+      add3dBuildings(map);
+      // three.js loads after the map is up, never in its way.
+      void import("./beaconLayer").then(({ BeaconLayer }) => {
+        if (!mapRef.current) return;
+        const beacons = new BeaconLayer();
+        map.addLayer(beacons);
+        beaconsRef.current = beacons;
+        setBeaconsReady(true);
+      });
     });
     if (import.meta.env.DEV) (window as unknown as Record<string, unknown>).__caremap_debug_map = map;
 
@@ -156,11 +208,25 @@ export function MapView({
       const container = containerRef.current;
       container.addEventListener("pointerdown", stopIdle, { once: true });
       container.addEventListener("wheel", stopIdle, { once: true });
-      map.once("load", step);
+      startIdleRef.current = step;
+      if (opening !== "intro") map.once("load", step);
     }
 
     return () => map.remove();
   }, []);
+
+  // Globe intro handed over: finish the descent, then let the idle drift begin.
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !handoff) return;
+    const run = () => {
+      if (!idleActiveRef.current) return; // the user already searched
+      map.flyTo({ ...OPENING, bearing: 0, duration: 2200, curve: 1.1, essential: true });
+      map.once("moveend", () => startIdleRef.current());
+    };
+    if (readyRef.current) run();
+    else map.once("load", run);
+  }, [handoff]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -297,6 +363,20 @@ export function MapView({
     if (readyRef.current) apply();
     else map.once("load", apply);
   }, [previewFacilities]);
+
+  // Light beams under the results (three.js, drawn inside the map).
+  useEffect(() => {
+    const layer = beaconsRef.current;
+    if (!beaconsReady || !layer) return;
+    {
+      const list: Beacon[] = facilities
+        .filter((f) => f.lat != null && f.lon != null)
+        .map((f) => ({ id: f.ccn, lng: f.lon!, lat: f.lat!, color: beaconColor(f, fplPct, insuranceType) }));
+      for (const [i, f] of internationalFacilities.entries()) list.push({ id: `intl-${i}`, lng: f.lon, lat: f.lat, color: INTERNATIONAL_MARKER_COLOR });
+      layer.setBeacons(list);
+      layer.setActive(activeCcn);
+    }
+  }, [beaconsReady, facilities, internationalFacilities, fplPct, insuranceType, activeCcn]);
 
   useEffect(() => {
     for (const { dot, facility } of dotsRef.current.values()) {
